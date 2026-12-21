@@ -1,4 +1,4 @@
--- PROJECT DEATH STAR | v2.0
+-- PROJECT DEATH STAR | v2.1
 -- Kyber Signal / Coruscant / December 2026
 -- Developed for kodez19 & Alex, with Nova.
 -- CC:Tweaked + BigReactors-Reactor (passive, FE-producing reactor).
@@ -6,7 +6,7 @@
 -- Starts in MANUAL. Does not change reactor state until commanded.
 -- Install as deathstar.lua; run deathstar to test before making startup.lua.
 
-local VERSION = "2.0"
+local VERSION = "2.1"
 local R = assert(peripheral.find("BigReactors-Reactor"), "Connect the reactor computer port.")
 local M = assert(peripheral.find("monitor"), "Connect the monitor wall.")
 local monitorName = peripheral.getName(M)
@@ -122,8 +122,8 @@ local function layout()
   -- Prefer comfortably readable text on a 4x4; smaller monitors use 0.5.
   M.setTextScale(1)
   W,H=M.getSize()
-  if W<39 or H<25 then M.setTextScale(0.5); W,H=M.getSize() end
-  return W>=39 and H>=25
+  if W<39 or H<24 then M.setTextScale(0.5); W,H=M.getSize() end
+  return W>=39 and H>=24
 end
 local function ink(fg,bg)
   M.setTextColor(colored and fg or C.white)
@@ -204,7 +204,7 @@ local function historyGraph(top,bottom)
 end
 local function draw(s)
   W,H=M.getSize()
-  if W<39 or H<25 then
+  if W<39 or H<24 then
     buttons={}; ink(C.white,C.black); M.clear()
     center(1,"MONITOR TOO SMALL"); center(2,"Use 4x4 or scale 0.5"); return
   end
@@ -241,27 +241,30 @@ local function draw(s)
   put(3,7,string.format("FUEL     %.1f%%  %s/%s mB",s.fuelPct,short(s.fuel),short(s.fuelMax)),C.white)
   bar(8,s.fuelPct,s.fuelPct<10 and C.red or C.yellow)
   local half=math.floor(W/2)
-  field(3,10,half-3,"PRODUCTION",short(s.output).." FE/t",C.cyan)
-  field(half+1,10,W-half-1,"FUEL USE",string.format("%.4f mB/t",s.burn),C.yellow)
-  field(3,12,half-3,"CORE TEMP",string.format("%.0f C",s.core),s.core>=warnTemp and C.red or C.white)
-  field(half+1,12,W-half-1,"CASING TEMP",string.format("%.0f C",s.casing))
-  put(3,14,string.format("RODS: %d%% insertion | %d rods%s",round(s.rods),s.count,s.rodMin~=s.rodMax and " MIXED" or ""),C.cyan)
-  bar(15,s.rods,C.cyan)
-  local rodsY=H-4*bh-3
+  local compact = H==24
+  local offset = compact and -1 or 0
+  field(3,10+offset,half-3,"PRODUCTION",short(s.output).." FE/t",C.cyan)
+  field(half+1,10+offset,W-half-1,"FUEL USE",string.format("%.4f mB/t",s.burn),C.yellow)
+  field(3,12+offset,half-3,"CORE TEMP",string.format("%.0f C",s.core),s.core>=warnTemp and C.red or C.white)
+  field(half+1,12+offset,W-half-1,"CASING TEMP",string.format("%.0f C",s.casing))
+  put(3,14+offset,string.format("RODS: %d%% insertion | %d rods%s",round(s.rods),s.count,s.rodMin~=s.rodMax and " MIXED" or ""),C.cyan)
+  bar(15+offset,s.rods,C.cyan)
+  local rodsY=compact and 18 or H-4*bh-3
   local powerY=rodsY+bh+1
   local modeY=powerY+bh+1
-  if rodsY>=19 then historyGraph(17,rodsY-1) end
+  if compact then historyGraph(16,17)
+  elseif rodsY>=19 then historyGraph(17,rodsY-1) end
   rowButtons(rodsY,bh,{{"-10%","r-10",C.gray},{"-1%","r-1",C.gray},{"+1%","r1",C.gray},{"+10%","r10",C.gray}})
   rowButtons(powerY,bh,{{"START","start",C.green},{"STOP","stop",C.red}})
   rowButtons(modeY,bh,{{mode=="AUTO" and "MANUAL MODE" or "ENABLE AUTO","auto",C.blue},{"SETTINGS","settings",C.gray}})
   local msg=s.core>=warnTemp and "WARNING: CORE TEMPERATURE HIGH"
         or s.fuelPct<10 and "WARNING: LOW FUEL" or notice
-  center(H-bh-1,msg:sub(1,W-2),(s.core>=warnTemp or s.fuelPct<10) and C.yellow or C.lightGray)
+  center(compact and 23 or H-bh-1,msg:sub(1,W-2),(s.core>=warnTemp or s.fuelPct<10) and C.yellow or C.lightGray)
   center(H,"AUTO "..low.."/"..high.."% | + rod = less power | Q quit",C.lightGray)
 end
 
 local ready=layout()
-assert(ready,"Monitor needs at least 39x25 characters at scale 0.5.")
+assert(ready,"Monitor needs at least 39x24 characters at scale 0.5.")
 term.clear(); term.setCursorPos(1,1)
 print("PROJECT DEATH STAR v"..VERSION)
 print("Touch monitor or use keyboard:")
