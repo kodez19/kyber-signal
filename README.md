@@ -1,7 +1,7 @@
 # kyber-signal
 Kyber Signal — Imperial Automation and Control Systems
 
-## Project Death Star — v2.0
+## Project Death Star — v2.1
 
 Imperial reactor management for the Kyber Signal Minecraft ATM10 server.
 Developed for kodez19 and Alex, with Nova.
@@ -11,7 +11,7 @@ Developed for kodez19 and Alex, with Nova.
 - CC: Tweaked computer
 - Extreme Reactors computer port exposing `BigReactors-Reactor`
 - Passive, FE-producing reactor
-- Advanced Monitor wall (4 × 3 recommended; 4 × 4 also supported by design)
+- Advanced Monitor wall (minimum detected resolution 39 × 24 characters at text scale 0.5)
 - HTTP downloads enabled in CC: Tweaked
 
 Connect the reactor computer port and monitor to the computer, directly or through wired modems, then enter these commands in the ComputerCraft shell:
@@ -43,7 +43,7 @@ The program reads reactor capacity and rod count from the peripheral automatical
 
 ### Validation
 
-Lua syntax and simulated touchscreen, automatic power management, fault handling and keyboard behavior have been tested. The actual ATM10 reactor API calls and 4 × 3 monitor layout still require in-game confirmation.
+Lua syntax and simulated touchscreen, automatic power management, fault handling and keyboard behavior have been tested. Version 2.1 adds a compact layout tested at the reported 57 × 24 character resolution, including simulated touch controls and automatic thresholds. Actual reactor telemetry and touchscreen operation still require in-game confirmation.
 
 ## Future projects
 
