@@ -1,4 +1,4 @@
--- PROJECT DEATH STAR | v2.1
+-- PROJECT DEATH STAR | v2.2
 -- Kyber Signal / Coruscant / December 2026
 -- Developed for kodez19 & Alex, with Nova.
 -- CC:Tweaked + BigReactors-Reactor (passive, FE-producing reactor).
@@ -6,14 +6,16 @@
 -- Starts in MANUAL. Does not change reactor state until commanded.
 -- Install as deathstar.lua; run deathstar to test before making startup.lua.
 
-local VERSION = "2.1"
+local VERSION = "2.2"
 local R = assert(peripheral.find("BigReactors-Reactor"), "Connect the reactor computer port.")
 local M = assert(peripheral.find("monitor"), "Connect the monitor wall.")
 local monitorName = peripheral.getName(M)
 local C = colors
 local colored = M.isColor()
 local mode, page, alive = "MANUAL", "main", true
-local low, high, warnTemp = 20, 95, 1400
+local low, high, warnTemp = 20, 90, 1400
+local rodInterval, rodClock = 3, 0
+local lastCharge, trend = nil, 0
 local notice, fault = "Ready. Manual control.", nil
 local buttons, history = {}, {}
 local W,H
@@ -41,13 +43,15 @@ local function loadConfig()
   if ok and type(v)=="table" then
     if finite(v.low) and finite(v.high) and v.low>=0 and v.high<=100 and v.high-v.low>=5 then
       low,high=round(v.low),round(v.high)
+      -- Migrate the original untouched default; preserve other custom settings.
+      if not v.version and low==20 and high==95 then high=90 end
     end
     if finite(v.warnTemp) and v.warnTemp>=500 and v.warnTemp<=5000 then warnTemp=round(v.warnTemp) end
   end
 end
 local function saveConfig()
   local ok,err=pcall(function()
-    local f=assert(fs.open(CFG,"w")); f.write(textutils.serialize({low=low,high=high,warnTemp=warnTemp})); f.close()
+    local f=assert(fs.open(CFG,"w")); f.write(textutils.serialize({version=VERSION,low=low,high=high,warnTemp=warnTemp})); f.close()
   end)
   notice=ok and "Settings saved." or ("Save failed: "..tostring(err))
 end
@@ -87,12 +91,12 @@ local function readState()
   return s
 end
 
--- Automatic mode only switches power, preserving your rod settings.
--- If telemetry fails while AUTO is active, attempt OFF and latch MANUAL.
+-- AUTO switches power; ADAPTIVE also follows the energy buffer with rod control.
+-- If telemetry fails in an automatic mode, attempt OFF and latch MANUAL.
 local function fail(err)
   if not fault then
     local attempt=""
-    if mode=="AUTO" then
+    if mode~="MANUAL" then
       local ok,result=pcall(R.setActive,false)
       attempt=(ok and result~=false) and " | OFF sent" or " | OFF failed"
     end
@@ -105,15 +109,67 @@ local function switch(on)
   local result=R.setActive(on)
   assert(result~=false,"Reactor rejected power command")
 end
-local function regulate(s)
-  if mode~="AUTO" then return s end
+local function resetAdaptive()
+  rodClock, lastCharge, trend = 0, nil, 0
+end
+local function setMode(value)
+  mode=value
+  resetAdaptive()
+  notice=value=="MANUAL" and "Manual control." or (value.." enabled.")
+end
+local function adjustRods(s, delta)
+  local level=clamp(round(s.rods)+delta,0,100)
+  if level==round(s.rods) and s.rodMin==s.rodMax then return false end
+  assert(R.setAllControlRodLevels(level)~=false,"Reactor rejected rod command")
+  return true,level
+end
+local function targetCharge()
+  -- Aim at 50% by default; keep the target inside customized thresholds.
+  return clamp(50,low+(high-low)*0.25,high-(high-low)*0.25)
+end
+local function regulate(s, sample)
+  if mode=="MANUAL" then return s end
   if s.active and (s.charge>=high or s.fuel<=0) then
     switch(false)
-    notice=s.fuel<=0 and "AUTO: fuel empty; stopped." or "AUTO: upper threshold; stopped."
+    resetAdaptive()
+    notice=s.fuel<=0 and (mode..": fuel empty; stopped.") or (mode..": upper threshold; stopped.")
     return readState()
   elseif not s.active and s.charge<=low and s.fuel>0 then
-    switch(true); notice="AUTO: lower threshold; started."
+    -- If rods were left fully inserted, give the reactor a useful restart.
+    if mode=="ADAPTIVE" then adjustRods(s,-10) end
+    switch(true)
+    resetAdaptive()
+    notice=mode..": lower threshold; started."
     return readState()
+  end
+  if mode~="ADAPTIVE" or not sample or not s.active then return s end
+  -- Update the trend only on real one-second samples, not touchscreen redraws.
+  if lastCharge then trend=0.5*trend+0.5*(s.charge-lastCharge) end
+  lastCharge=s.charge
+  rodClock=rodClock+1
+  if rodClock<rodInterval then return s end
+  rodClock=0
+  local target=targetCharge()
+  local deadband=math.min(5,(high-low)*0.15)
+  local projected=clamp(s.charge+trend*5,0,100)
+  local error=projected-target
+  local delta=0
+  if s.charge<=low then delta=-10
+  elseif s.charge>=high-math.min(10,(high-low)*0.20) then delta=10
+  elseif math.abs(error)>deadband then
+    local step=math.abs(error)>=20 and 5 or (math.abs(error)>=10 and 3 or 1)
+    delta=error>0 and step or -step
+  end
+  if delta~=0 then
+    local changed,level=adjustRods(s,delta)
+    if changed then
+      notice="ADAPTIVE: rods "..level.."% | target "..round(target).."%."
+      return readState()
+    else
+      notice=delta<0 and "ADAPTIVE: maximum output requested." or "ADAPTIVE: minimum output requested."
+    end
+  else
+    notice="ADAPTIVE: holding rods | target "..round(target).."%."
   end
   return s
 end
@@ -206,7 +262,7 @@ local function draw(s)
   W,H=M.getSize()
   if W<39 or H<24 then
     buttons={}; ink(C.white,C.black); M.clear()
-    center(1,"MONITOR TOO SMALL"); center(2,"Use 4x4 or scale 0.5"); return
+    center(1,"MONITOR TOO SMALL"); center(2,"Need 39x24 at scale 0.5"); return
   end
   local bh=H>=32 and 2 or 1
   local nav=H-bh+1
@@ -230,7 +286,7 @@ local function draw(s)
     y=y+bh+3
     center(y,"CORE WARNING       "..warnTemp.." C")
     rowButtons(y+1,bh,{{"-100","tempDown",C.gray},{"+100","tempUp",C.gray}})
-    center(y+bh+2,"Warning only. Rod insertion stays manual.",C.yellow)
+    center(y+bh+2,"Temp is warning only; ADAPTIVE moves rods.",C.yellow)
     center(H-bh-1,"Boots in MANUAL; settings persist.",C.lightGray)
     rowButtons(nav,bh,{{"SAVE","save",C.green},{"DASHBOARD","main",C.blue}})
     return
@@ -256,11 +312,11 @@ local function draw(s)
   elseif rodsY>=19 then historyGraph(17,rodsY-1) end
   rowButtons(rodsY,bh,{{"-10%","r-10",C.gray},{"-1%","r-1",C.gray},{"+1%","r1",C.gray},{"+10%","r10",C.gray}})
   rowButtons(powerY,bh,{{"START","start",C.green},{"STOP","stop",C.red}})
-  rowButtons(modeY,bh,{{mode=="AUTO" and "MANUAL MODE" or "ENABLE AUTO","auto",C.blue},{"SETTINGS","settings",C.gray}})
+  rowButtons(modeY,bh,{{"MANUAL","manual",mode=="MANUAL" and C.blue or C.gray},{"AUTO","auto",mode=="AUTO" and C.blue or C.gray},{"ADAPTIVE","adaptive",mode=="ADAPTIVE" and C.blue or C.gray},{"SETTINGS","settings",C.gray}})
   local msg=s.core>=warnTemp and "WARNING: CORE TEMPERATURE HIGH"
         or s.fuelPct<10 and "WARNING: LOW FUEL" or notice
   center(compact and 23 or H-bh-1,msg:sub(1,W-2),(s.core>=warnTemp or s.fuelPct<10) and C.yellow or C.lightGray)
-  center(H,"AUTO "..low.."/"..high.."% | + rod = less power | Q quit",C.lightGray)
+  center(H,"LIMITS "..low.."/"..high.."% | TARGET "..round(targetCharge()).."% | Q quit",C.lightGray)
 end
 
 local ready=layout()
@@ -268,14 +324,15 @@ assert(ready,"Monitor needs at least 39x24 characters at scale 0.5.")
 term.clear(); term.setCursorPos(1,1)
 print("PROJECT DEATH STAR v"..VERSION)
 print("Touch monitor or use keyboard:")
-print("S start | X stop | A auto/manual")
+print("S start | X stop | M manual")
+print("A auto | D adaptive")
 print("Arrows: rod +/-1 or +/-10")
 print("T settings | R retry | Q quit")
 print("Q leaves current reactor state.")
 local last=nil
 local function refresh(sample)
   if not fault then
-    local ok,result=pcall(function() return regulate(readState()) end)
+    local ok,result=pcall(function() return regulate(readState(),sample) end)
     if ok then
       last=result
       if sample then
@@ -290,15 +347,15 @@ local function act(a)
   if a=="quit" then alive=false; return end
   if a=="retry" then fault=nil; page="main"; notice="Retrying in MANUAL."; return end
   if a=="stop" then
-    mode="MANUAL"; switch(false); notice="Manual stop."; return
+    setMode("MANUAL"); switch(false); notice="Manual stop."; return
   end
   if fault then return end
   if a=="start" then
-    mode="MANUAL"; local s=readState(); assert(s.fuel>0,"No fuel")
+    setMode("MANUAL"); local s=readState(); assert(s.fuel>0,"No fuel")
     switch(true); notice="Manual start."
-  elseif a=="auto" then
-    if mode=="AUTO" then mode="MANUAL"; notice="Manual control."
-    else mode="AUTO"; notice="Auto enabled." end
+  elseif a=="manual" then setMode("MANUAL")
+  elseif a=="auto" then setMode("AUTO")
+  elseif a=="adaptive" then setMode("ADAPTIVE")
   elseif a=="settings" then page="settings"
   elseif a=="main" then page="main"
   elseif a=="save" then saveConfig()
@@ -309,14 +366,14 @@ local function act(a)
   elseif a=="tempDown" then warnTemp=clamp(warnTemp-100,500,5000)
   elseif a=="tempUp" then warnTemp=clamp(warnTemp+100,500,5000)
   elseif a:sub(1,1)=="r" and tonumber(a:sub(2)) then
+    if mode=="ADAPTIVE" then setMode("MANUAL") end
     local s=readState()
-    local level=clamp(round(s.rods)+tonumber(a:sub(2)),0,100)
-    assert(R.setAllControlRodLevels(level)~=false,"Reactor rejected rod command")
-    notice="All rods set to "..level.."%."
+    local changed,level=adjustRods(s,tonumber(a:sub(2)))
+    notice=changed and ("All rods set to "..level.."%.") or "Rod limit reached."
   end
 end
 local keysToAction={[keys.s]="start",[keys.x]="stop",[keys.a]="auto",
-  [keys.q]="quit",[keys.r]="retry",[keys.t]="settings",[keys.up]="r1",
+  [keys.m]="manual",[keys.d]="adaptive",[keys.q]="quit",[keys.r]="retry",[keys.t]="settings",[keys.up]="r1",
   [keys.down]="r-1",[keys.right]="r10",[keys.left]="r-10",[keys.backspace]="main"}
 local function handle(a)
   local ok,err=pcall(act,a)
