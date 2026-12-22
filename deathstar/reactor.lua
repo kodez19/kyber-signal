@@ -1,4 +1,4 @@
--- PROJECT DEATH STAR | v2.2
+-- PROJECT DEATH STAR | v2.3
 -- Kyber Signal / Coruscant / December 2026
 -- Developed for kodez19 & Alex, with Nova.
 -- CC:Tweaked + BigReactors-Reactor (passive, FE-producing reactor).
@@ -6,7 +6,7 @@
 -- Starts in MANUAL. Does not change reactor state until commanded.
 -- Install as deathstar.lua; run deathstar to test before making startup.lua.
 
-local VERSION = "2.2"
+local VERSION = "2.3"
 local R = assert(peripheral.find("BigReactors-Reactor"), "Connect the reactor computer port.")
 local M = assert(peripheral.find("monitor"), "Connect the monitor wall.")
 local monitorName = peripheral.getName(M)
@@ -14,6 +14,7 @@ local C = colors
 local colored = M.isColor()
 local mode, page, alive = "MANUAL", "main", true
 local low, high, warnTemp = 20, 90, 1400
+local goal, configNotice = 50, "Settings loaded."
 local rodInterval, rodClock = 3, 0
 local lastCharge, trend = nil, 0
 local notice, fault = "Ready. Manual control.", nil
@@ -36,6 +37,9 @@ local function short(n)
   elseif a>=1e3 then return string.format("%.2fk",n/1e3)
   else return string.format("%.1f",n) end
 end
+local function normalizeGoal()
+  goal=clamp(round(goal),low+1,high==100 and 100 or high-1)
+end
 local function loadConfig()
   if not fs.exists(CFG) then return end
   local f=assert(fs.open(CFG,"r")); local raw=f.readAll(); f.close()
@@ -47,13 +51,16 @@ local function loadConfig()
       if not v.version and low==20 and high==95 then high=90 end
     end
     if finite(v.warnTemp) and v.warnTemp>=500 and v.warnTemp<=5000 then warnTemp=round(v.warnTemp) end
+    if finite(v.goal) then goal=v.goal end
+    normalizeGoal()
   end
 end
 local function saveConfig()
   local ok,err=pcall(function()
-    local f=assert(fs.open(CFG,"w")); f.write(textutils.serialize({version=VERSION,low=low,high=high,warnTemp=warnTemp})); f.close()
+    local f=assert(fs.open(CFG,"w")); f.write(textutils.serialize({version=VERSION,low=low,high=high,warnTemp=warnTemp,goal=goal})); f.close()
   end)
-  notice=ok and "Settings saved." or ("Save failed: "..tostring(err))
+  configNotice=ok and "Settings saved." or ("Save failed: "..tostring(err))
+  notice=configNotice
 end
 pcall(loadConfig)
 
@@ -124,8 +131,11 @@ local function adjustRods(s, delta)
   return true,level
 end
 local function targetCharge()
-  -- Aim at 50% by default; keep the target inside customized thresholds.
-  return clamp(50,low+(high-low)*0.25,high-(high-low)*0.25)
+  return goal
+end
+local function startThreshold()
+  if mode=="ADAPTIVE" and goal==100 then return math.max(low,95) end
+  return low
 end
 local function regulate(s, sample)
   if mode=="MANUAL" then return s end
@@ -134,7 +144,7 @@ local function regulate(s, sample)
     resetAdaptive()
     notice=s.fuel<=0 and (mode..": fuel empty; stopped.") or (mode..": upper threshold; stopped.")
     return readState()
-  elseif not s.active and s.charge<=low and s.fuel>0 then
+  elseif not s.active and s.charge<=startThreshold() and s.fuel>0 then
     -- If rods were left fully inserted, give the reactor a useful restart.
     if mode=="ADAPTIVE" then adjustRods(s,-10) end
     switch(true)
@@ -150,12 +160,12 @@ local function regulate(s, sample)
   if rodClock<rodInterval then return s end
   rodClock=0
   local target=targetCharge()
-  local deadband=math.min(5,(high-low)*0.15)
-  local projected=clamp(s.charge+trend*5,0,100)
+  local deadband=target==100 and 0.5 or math.min(5,(target-low)/2,(high-target)/2)
+  local projected=s.charge+trend*5
   local error=projected-target
   local delta=0
   if s.charge<=low then delta=-10
-  elseif s.charge>=high-math.min(10,(high-low)*0.20) then delta=10
+  elseif target<100 and s.charge>=high-math.min(10,(high-target)/2) then delta=10
   elseif math.abs(error)>deadband then
     local step=math.abs(error)>=20 and 5 or (math.abs(error)>=10 and 3 or 1)
     delta=error>0 and step or -step
@@ -277,17 +287,23 @@ local function draw(s)
     return
   end
   if page=="settings" then
-    center(5,"AUTOMATIC ENERGY MANAGEMENT",C.cyan)
-    center(7,"START AT OR BELOW   "..low.."%")
-    rowButtons(8,bh,{{"-5","lowDown",C.gray},{"+5","lowUp",C.gray}})
-    local y=8+bh+2
+    center(5,"ADAPTIVE / AUTOMATIC SETTINGS",C.cyan)
+    local y=6
+    local stride=bh+2
+    center(y,"BUFFER GOAL         "..goal.."%",C.cyan)
+    rowButtons(y+1,bh,{{"-5%","goal-5",C.gray},{"-1%","goal-1",C.gray},{"+1%","goal1",C.gray},{"+5%","goal5",C.gray}})
+    y=y+stride
+    center(y,"START AT OR BELOW   "..low.."%")
+    rowButtons(y+1,bh,{{"-5","lowDown",C.gray},{"+5","lowUp",C.gray}})
+    y=y+stride
     center(y,"STOP AT OR ABOVE    "..high.."%")
     rowButtons(y+1,bh,{{"-5","highDown",C.gray},{"+5","highUp",C.gray}})
-    y=y+bh+3
-    center(y,"CORE WARNING       "..warnTemp.." C")
+    y=y+stride
+    center(y,"CORE WARNING        "..warnTemp.." C")
     rowButtons(y+1,bh,{{"-100","tempDown",C.gray},{"+100","tempUp",C.gray}})
-    center(y+bh+2,"Temp is warning only; ADAPTIVE moves rods.",C.yellow)
-    center(H-bh-1,"Boots in MANUAL; settings persist.",C.lightGray)
+    center(y+bh+2,goal==100 and "ADAPTIVE FULL: restart at 95% or higher." or "Temp warning only; goal controls rods.",C.yellow)
+    center(H-bh-2,configNotice:sub(1,W-2),C.lightGray)
+    center(H-bh-1,"SAVE to retain; boots in MANUAL.",C.lightGray)
     rowButtons(nav,bh,{{"SAVE","save",C.green},{"DASHBOARD","main",C.blue}})
     return
   end
@@ -316,7 +332,7 @@ local function draw(s)
   local msg=s.core>=warnTemp and "WARNING: CORE TEMPERATURE HIGH"
         or s.fuelPct<10 and "WARNING: LOW FUEL" or notice
   center(compact and 23 or H-bh-1,msg:sub(1,W-2),(s.core>=warnTemp or s.fuelPct<10) and C.yellow or C.lightGray)
-  center(H,"LIMITS "..low.."/"..high.."% | TARGET "..round(targetCharge()).."% | Q quit",C.lightGray)
+  center(H,"LIMITS "..startThreshold().."/"..high.."% | TARGET "..round(targetCharge()).."% | Q quit",C.lightGray)
 end
 
 local ready=layout()
@@ -359,12 +375,25 @@ local function act(a)
   elseif a=="settings" then page="settings"
   elseif a=="main" then page="main"
   elseif a=="save" then saveConfig()
-  elseif a=="lowDown" then low=clamp(low-5,0,high-5); notice="Unsaved settings."
-  elseif a=="lowUp" then low=clamp(low+5,0,high-5); notice="Unsaved settings."
-  elseif a=="highDown" then high=clamp(high-5,low+5,100); notice="Unsaved settings."
-  elseif a=="highUp" then high=clamp(high+5,low+5,100); notice="Unsaved settings."
-  elseif a=="tempDown" then warnTemp=clamp(warnTemp-100,500,5000)
-  elseif a=="tempUp" then warnTemp=clamp(warnTemp+100,500,5000)
+  elseif a:sub(1,4)=="goal" and tonumber(a:sub(5)) then
+    goal=clamp(goal+tonumber(a:sub(5)),low+1,100)
+    if goal>=high then
+      high=math.min(100,goal+5)
+      configNotice="Stop limit raised to "..high.."%; save."
+    else configNotice="Goal "..goal.."%; save to retain." end
+    normalizeGoal()
+    resetAdaptive()
+  elseif a=="lowDown" or a=="lowUp" or a=="highDown" or a=="highUp" then
+    if a=="lowDown" then low=clamp(low-5,0,high-5)
+    elseif a=="lowUp" then low=clamp(low+5,0,high-5)
+    elseif a=="highDown" then high=clamp(high-5,low+5,100)
+    else high=clamp(high+5,low+5,100) end
+    normalizeGoal()
+    resetAdaptive()
+    configNotice="Thresholds changed; save to retain."
+  elseif a=="tempDown" or a=="tempUp" then
+    warnTemp=clamp(warnTemp+(a=="tempDown" and -100 or 100),500,5000)
+    configNotice="Temperature changed; save to retain."
   elseif a:sub(1,1)=="r" and tonumber(a:sub(2)) then
     if mode=="ADAPTIVE" then setMode("MANUAL") end
     local s=readState()
