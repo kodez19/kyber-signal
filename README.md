@@ -1,7 +1,7 @@
 # kyber-signal
 Kyber Signal — Imperial Automation and Control Systems
 
-## Project Death Star — v2.1
+## Project Death Star — v2.2
 
 Imperial reactor management for the Kyber Signal Minecraft ATM10 server.
 Developed for kodez19 and Alex, with Nova.
@@ -31,19 +31,25 @@ The controller initially starts in **MANUAL** and does not change the reactor st
 |---|---|
 | START / S | Start reactor; switch to manual |
 | STOP / X | Stop reactor; switch to manual |
-| AUTO / A | Toggle automatic energy-buffer management |
-| -10%, -1%, +1%, +10% / arrow keys | Adjust all control rods together |
+| MANUAL / M | Disable automatic control; leave current reactor state unchanged |
+| AUTO / A | Start/stop at charge thresholds; preserve rod settings |
+| ADAPTIVE / D | Start/stop at thresholds and continuously adjust rods to follow load |
+| -10%, -1%, +1%, +10% / arrow keys | Adjust all control rods together (switches ADAPTIVE to MANUAL) |
 | SETTINGS / T | Configure charge thresholds and temperature warning |
 | RETRY / R | Retry after a telemetry/control fault |
 | Q | Exit; leave current reactor state unchanged |
 
-Default automatic thresholds: start at or below 20% energy, stop at or above 95%. Settings can be saved locally; mode resets to MANUAL on every launch. Higher rod insertion generally reduces output. Temperature warnings are informational, not an automatic shutdown threshold. A telemetry or control fault while AUTO is active attempts to stop the reactor and returns to MANUAL; inspect the reactor if a command fails.
+Default automatic thresholds: start at or below 20% energy, stop at or above 90%. An old saved 20%/95% default is migrated to 20%/90%; other saved thresholds are preserved. Settings can be saved locally; mode resets to MANUAL on every launch.
+
+ADAPTIVE targets approximately 50% charge by default (adjusted to remain inside customized thresholds). It samples the energy buffer every second and adjusts all rods together every three seconds when needed, accounting for charge direction and rate. Insertion increases to reduce production; withdrawal increases production. It holds rods near target when stable, uses 1–10 percentage-point steps, and retains start/stop thresholds as a fallback if load exceeds or falls below available output. Limits are triggers, not guarantees that the buffer never crosses them.
+
+Temperature warnings are informational, not an automatic shutdown threshold. A telemetry or control fault while AUTO or ADAPTIVE is active attempts to stop the reactor and returns to MANUAL; inspect the reactor if a command fails.
 
 The program reads reactor capacity and rod count from the peripheral automatically. Historical power output is shown when display space permits.
 
 ### Validation
 
-Lua syntax and simulated touchscreen, automatic power management, fault handling and keyboard behavior have been tested. Version 2.1 adds a compact layout tested at the reported 57 × 24 character resolution, including simulated touch controls and automatic thresholds. Actual reactor telemetry and touchscreen operation still require in-game confirmation.
+Lua syntax and simulated touchscreen, automatic power management, fault handling and keyboard behavior have been tested. The 57 × 24 character compact layout has been retained. Version 2.2 was tested with simulated touchscreen input, adaptive rod withdrawal/insertion and holding, 20%/90% start/stop behavior, manual override, legacy AUTO mode, legacy config migration and fault handling. Adaptive response still needs live in-game tuning with actual load and reactor thermal behavior.
 
 ## Future projects
 
