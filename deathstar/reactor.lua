@@ -1,4 +1,4 @@
--- PROJECT DEATH STAR | v2.4
+-- PROJECT DEATH STAR | v2.5
 -- Kyber Signal / Coruscant / December 2026
 -- Developed for kodez19 & Alex, with Nova.
 -- CC:Tweaked + BigReactors-Reactor (passive, FE-producing reactor).
@@ -6,7 +6,7 @@
 -- First launch is MANUAL; later launches restore the saved operating mode.
 -- Install as /deathstar.lua, and use /startup.lua to launch at boot.
 
-local VERSION = "2.4"
+local VERSION = "2.5"
 local R = assert(peripheral.find("BigReactors-Reactor"), "Connect the reactor computer port.")
 local M = assert(peripheral.find("monitor"), "Connect the monitor wall.")
 local monitorName = peripheral.getName(M)
@@ -15,8 +15,8 @@ local colored = M.isColor()
 local mode, page, alive = "MANUAL", "main", true
 local low, high, warnTemp = 20, 90, 1400
 local goal, configNotice = 50, "Settings loaded."
-local rodInterval, rodClock = 3, 0
-local lastCharge, trend = nil, 0
+local pollInterval, rodInterval, screenInterval = 0.25, 0.5, 1
+local lastCharge, lastSample, lastRod, lastEval, trend = nil, nil, nil, nil, 0
 local notice, fault = "Ready. Manual control.", nil
 local buttons, history = {}, {}
 local W,H
@@ -40,7 +40,7 @@ local function short(n)
   else return string.format("%.1f",n) end
 end
 local function normalizeGoal()
-  goal=clamp(round(goal),low+1,high==100 and 100 or high-1)
+  goal=clamp(round(goal),1,100)
 end
 local function loadConfig()
   if not fs.exists(CFG) then return end
@@ -161,7 +161,7 @@ local function switch(on)
   assert(result~=false,"Reactor rejected power command")
 end
 local function resetAdaptive()
-  rodClock, lastCharge, trend = 0, nil, 0
+  lastCharge, lastSample, lastRod, lastEval, trend = nil, nil, nil, nil, 0
 end
 local function setMode(value)
   mode=value
@@ -180,49 +180,83 @@ local function targetCharge()
   return goal
 end
 local function startThreshold()
-  if mode=="ADAPTIVE" and goal==100 then return math.max(low,95) end
   return low
 end
 local function regulate(s, sample)
   if mode=="MANUAL" then return s end
-  -- Resume an interrupted run, but honor the normal upper/fuel limits.
-  -- This flag is consumed only after the first valid telemetry sample.
   local resume=resumePending
   resumePending=false
-  if s.active and (s.charge>=high or s.fuel<=0) then
+  if s.active and s.fuel<=0 then
     switch(false)
     resetAdaptive()
-    notice=s.fuel<=0 and (mode..": fuel empty; stopped.") or (mode..": upper threshold; stopped.")
-    return readState()
-  elseif not s.active and s.fuel>0 and (s.charge<=startThreshold() or (resume and s.charge<high)) then
-    -- If rods were left fully inserted, give the reactor a useful restart.
-    if mode=="ADAPTIVE" then adjustRods(s,-10) end
-    switch(true)
-    resetAdaptive()
-    notice=resume and (mode..": previous run resumed.") or (mode..": lower threshold; started.")
+    notice=mode..": fuel empty; stopped."
     return readState()
   end
-  if mode~="ADAPTIVE" or not sample or not s.active then return s end
-  -- Update the trend only on real one-second samples, not touchscreen redraws.
-  if lastCharge then trend=0.5*trend+0.5*(s.charge-lastCharge) end
-  lastCharge=s.charge
-  rodClock=rodClock+1
-  if rodClock<rodInterval then return s end
-  rodClock=0
+  if mode=="AUTO" then
+    if s.active and s.charge>=high then
+      switch(false)
+      notice="AUTO: upper threshold; stopped."
+      return readState()
+    elseif not s.active and s.fuel>0 and (s.charge<=low or (resume and s.charge<high)) then
+      switch(true)
+      notice=resume and "AUTO: previous run resumed." or "AUTO: lower threshold; started."
+      return readState()
+    end
+    return s
+  end
+  -- Adaptive is a continuous governor. At a restart, insert all rods
+  -- before energizing if already at/above target; otherwise resume
+  -- the last rod position and let the governor ramp as needed.
+  if not s.active then
+    if s.fuel<=0 then notice="ADAPTIVE: waiting for fuel."; return s end
+    if s.charge>=goal then adjustRods(s,100-round(s.rods)) end
+    switch(true)
+    resetAdaptive()
+    notice="ADAPTIVE: regulating continuously."
+    return readState()
+  end
+  if not sample then return s end
+
+  -- Time-normalized charge slope (%/second), exponentially filtered.
+  -- Discard a stale sample after a long pause rather than overreact.
+  local now=os.clock()
+  if lastSample and now>lastSample and now-lastSample<=3 then
+    local dt=now-lastSample
+    local rate=(s.charge-lastCharge)/dt
+    local alpha=1-math.exp(-dt/0.75)
+    trend=trend+alpha*(rate-trend)
+  elseif not lastSample or now-lastSample>3 then
+    trend=0
+  end
+  lastSample,lastCharge=now,s.charge
+  if not lastEval then lastEval,lastRod=now,now; return s end
+  if now-lastEval+0.0001<rodInterval then return s end
+  lastEval=now
   local target=targetCharge()
-  local deadband=target==100 and 0.5 or math.min(5,(target-low)/2,(high-target)/2)
-  local projected=s.charge+trend*5
-  local error=projected-target
+  local error=s.charge-target
+  local deadband=target==100 and 0.5 or 1.0
+  -- Slope damping: aim for a gradual ~16-second correction rather
+  -- than accumulating rod changes while the plant is already recovering.
+  local predicted=error+16*trend
   local delta=0
-  if s.charge<=low then delta=-10
-  elseif target<100 and s.charge>=high-math.min(10,(high-target)/2) then delta=10
-  elseif math.abs(error)>deadband then
-    local step=math.abs(error)>=20 and 5 or (math.abs(error)>=10 and 3 or 1)
-    delta=error>0 and step or -step
+  -- No accumulation at saturation. At a full buffer, go to minimum
+  -- output. A falling buffer immediately re-enables normal regulation.
+  if s.charge>=100 and trend>=-0.05 then
+    delta=100-round(s.rods)
+  elseif math.abs(error)<=deadband and math.abs(trend)<=0.15 then
+    delta=0
+  elseif math.abs(predicted)>deadband then
+    -- Gentle near the setpoint; stronger only well outside it.
+    local step=math.abs(predicted)>=20 and 5 or (math.abs(predicted)>=10 and 3 or 1)
+    delta=predicted>0 and step or -step
+    -- Near target, allow extra time for thermal response between
+    -- successive rod moves. Still evaluate slope every half-second.
+    if math.abs(error)<5 and math.abs(predicted)<5 and now-lastRod<1.5 then return s end
   end
   if delta~=0 then
     local changed,level=adjustRods(s,delta)
     if changed then
+      lastRod=now
       notice="ADAPTIVE: rods "..level.."% | target "..round(target).."%."
       return readState()
     else
@@ -343,15 +377,15 @@ local function draw(s)
     center(y,"BUFFER GOAL         "..goal.."%",C.cyan)
     rowButtons(y+1,bh,{{"-5%","goal-5",C.gray},{"-1%","goal-1",C.gray},{"+1%","goal1",C.gray},{"+5%","goal5",C.gray}})
     y=y+stride
-    center(y,"START AT OR BELOW   "..low.."%")
+    center(y,"AUTO START AT      "..low.."%")
     rowButtons(y+1,bh,{{"-5","lowDown",C.gray},{"+5","lowUp",C.gray}})
     y=y+stride
-    center(y,"STOP AT OR ABOVE    "..high.."%")
+    center(y,"AUTO STOP AT       "..high.."%")
     rowButtons(y+1,bh,{{"-5","highDown",C.gray},{"+5","highUp",C.gray}})
     y=y+stride
     center(y,"CORE WARNING        "..warnTemp.." C")
     rowButtons(y+1,bh,{{"-100","tempDown",C.gray},{"+100","tempUp",C.gray}})
-    center(y+bh+2,goal==100 and "ADAPTIVE FULL: restart at 95% or higher." or "Temp warning only; goal controls rods.",C.yellow)
+    center(y+bh+2,"ADAPTIVE: goal only | Temp warning only.",C.yellow)
     center(H-bh-2,configNotice:sub(1,W-2),C.lightGray)
     center(H-bh-1,"SAVE settings; mode resumes on boot.",C.lightGray)
     rowButtons(nav,bh,{{"SAVE","save",C.green},{"DASHBOARD","main",C.blue}})
@@ -383,7 +417,7 @@ local function draw(s)
         or s.core>=warnTemp and "WARNING: CORE TEMPERATURE HIGH"
         or s.fuelPct<10 and "WARNING: LOW FUEL" or notice
   center(compact and 23 or H-bh-1,msg:sub(1,W-2),(stateError or s.core>=warnTemp or s.fuelPct<10) and C.yellow or C.lightGray)
-  center(H,"LIMITS "..startThreshold().."/"..high.."% | TARGET "..round(targetCharge()).."% | Q quit",C.lightGray)
+  center(H,mode=="ADAPTIVE" and ("CONTINUOUS | TARGET "..round(targetCharge()).."% | Q quit") or ("AUTO "..startThreshold().."/"..high.."% | TARGET "..round(targetCharge()).."% | Q quit"),C.lightGray)
 end
 
 local ready=layout()
@@ -397,7 +431,7 @@ print("Arrows: rod +/-1 or +/-10")
 print("T settings | R retry | Q quit")
 print("Q exits; saved mode resumes next launch.")
 local last=nil
-local function refresh(sample)
+local function refresh(sample, redraw)
   if not fault then
     local ok,result=pcall(function() return regulate(readState(),sample) end)
     if ok then
@@ -406,13 +440,13 @@ local function refresh(sample)
         savedActive=last.active
         persistState()
       end
-      if sample then
+      if sample and redraw then
         history[#history+1]=math.max(0,last.output)
         if #history>160 then table.remove(history,1) end
       end
     else fail(result); print("FAULT: "..fault) end
   end
-  draw(last)
+  if redraw or fault then draw(last) end
 end
 local function act(a)
   if a=="quit" then alive=false; return end
@@ -431,11 +465,8 @@ local function act(a)
   elseif a=="main" then page="main"
   elseif a=="save" then saveConfig()
   elseif a:sub(1,4)=="goal" and tonumber(a:sub(5)) then
-    goal=clamp(goal+tonumber(a:sub(5)),low+1,100)
-    if goal>=high then
-      high=math.min(100,goal+5)
-      configNotice="Stop limit raised to "..high.."%; save."
-    else configNotice="Goal "..goal.."%; save to retain." end
+    goal=clamp(goal+tonumber(a:sub(5)),1,100)
+    configNotice="Goal "..goal.."%; save to retain."
     normalizeGoal()
     resetAdaptive()
   elseif a=="lowDown" or a=="lowUp" or a=="highDown" or a=="highUp" then
@@ -462,21 +493,26 @@ local keysToAction={[keys.s]="start",[keys.x]="stop",[keys.a]="auto",
 local function handle(a)
   local ok,err=pcall(act,a)
   if not ok then fail(err); print("FAULT: "..tostring(err)) end
-  if alive then refresh(false) end
+  if alive then refresh(false,true) end
 end
 local ok,err=pcall(function()
-  refresh(true)
-  local timer=os.startTimer(1)
+  refresh(true,true)
+  local lastDraw=os.clock()
+  local timer=os.startTimer(pollInterval)
   while alive do
     local e,a,b,c=os.pullEventRaw()
     if e=="terminate" then alive=false
-    elseif e=="timer" and a==timer then refresh(true); timer=os.startTimer(1)
+    elseif e=="timer" and a==timer then
+      local now=os.clock()
+      local redraw=now-lastDraw+0.0001>=screenInterval
+      if redraw then lastDraw=now end
+      refresh(true,redraw); timer=os.startTimer(pollInterval)
     elseif e=="key" and keysToAction[a] and not b then handle(keysToAction[a])
     elseif e=="monitor_touch" and a==monitorName and colored then
       for _,v in ipairs(buttons) do
         if b>=v.x and b<v.x+v.w and c>=v.y and c<v.y+v.h then handle(v.action); break end
       end
-    elseif e=="monitor_resize" and a==monitorName then refresh(false) end
+    elseif e=="monitor_resize" and a==monitorName then refresh(false,true) end
   end
   os.cancelTimer(timer)
 end)
