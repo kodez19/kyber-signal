@@ -1,12 +1,12 @@
--- PROJECT DEATH STAR | v2.3
+-- PROJECT DEATH STAR | v2.4
 -- Kyber Signal / Coruscant / December 2026
 -- Developed for kodez19 & Alex, with Nova.
 -- CC:Tweaked + BigReactors-Reactor (passive, FE-producing reactor).
 -- Original design; inspired by classic ComputerCraft reactor controllers.
--- Starts in MANUAL. Does not change reactor state until commanded.
--- Install as deathstar.lua; run deathstar to test before making startup.lua.
+-- First launch is MANUAL; later launches restore the saved operating mode.
+-- Install as /deathstar.lua, and use /startup.lua to launch at boot.
 
-local VERSION = "2.3"
+local VERSION = "2.4"
 local R = assert(peripheral.find("BigReactors-Reactor"), "Connect the reactor computer port.")
 local M = assert(peripheral.find("monitor"), "Connect the monitor wall.")
 local monitorName = peripheral.getName(M)
@@ -20,7 +20,9 @@ local lastCharge, trend = nil, 0
 local notice, fault = "Ready. Manual control.", nil
 local buttons, history = {}, {}
 local W,H
-local CFG = "deathstar.cfg"
+local CFG = "/deathstar.cfg"
+local STATE = "/deathstar.state"
+local savedActive, resumePending, stateError = nil, false, nil
 
 local function clamp(n,a,b) return math.max(a,math.min(b,n)) end
 local function round(n) return math.floor(n+0.5) end
@@ -63,6 +65,46 @@ local function saveConfig()
   notice=configNotice
 end
 pcall(loadConfig)
+
+-- Keep operating mode independent of unsaved settings.
+-- Only write on mode/fault/power-state changes, not on each sample.
+local function persistState()
+  local ok,err=pcall(function()
+    local f=assert(fs.open(STATE..".tmp","w"))
+    f.write(textutils.serialize({version=VERSION,mode=mode,active=savedActive,fault=fault}))
+    f.close()
+    if fs.exists(STATE) then
+      if fs.exists(STATE..".bak") then fs.delete(STATE..".bak") end
+      fs.move(STATE,STATE..".bak")
+    end
+    fs.move(STATE..".tmp",STATE)
+  end)
+  stateError=not ok and tostring(err) or nil
+  if stateError then print("STATE SAVE FAILED: "..stateError) end
+  return ok
+end
+local function loadOperatingState()
+  for _,path in ipairs({STATE,STATE..".bak"}) do
+    if fs.exists(path) then
+      local ok,v=pcall(function()
+        local f=assert(fs.open(path,"r")); local raw=f.readAll(); f.close()
+        return textutils.unserialize(raw)
+      end)
+      if ok and type(v)=="table" and (v.mode=="MANUAL" or v.mode=="AUTO" or v.mode=="ADAPTIVE") then
+        if type(v.fault)=="string" and #v.fault>0 then
+          mode="MANUAL"; fault=v.fault; notice="Saved fault; inspect reactor and RETRY."
+        else
+          mode=v.mode
+          if type(v.active)=="boolean" then savedActive=v.active end
+          resumePending=mode~="MANUAL" and savedActive==true
+          notice="Restored "..mode.." mode."
+        end
+        return
+      end
+    end
+  end
+end
+pcall(loadOperatingState)
 
 local required={"mbIsAssembled","getActive","setActive","getEnergyStored",
   "getEnergyCapacity","getEnergyProducedLastTick","getFuelTemperature",
@@ -109,6 +151,8 @@ local function fail(err)
     end
     fault=tostring(err)..attempt
     mode="MANUAL"
+    savedActive=nil; resumePending=false
+    persistState()
     notice="FAULT: inspect reactor; use RETRY."
   end
 end
@@ -121,6 +165,8 @@ local function resetAdaptive()
 end
 local function setMode(value)
   mode=value
+  savedActive=nil; resumePending=false
+  persistState()
   resetAdaptive()
   notice=value=="MANUAL" and "Manual control." or (value.." enabled.")
 end
@@ -139,17 +185,21 @@ local function startThreshold()
 end
 local function regulate(s, sample)
   if mode=="MANUAL" then return s end
+  -- Resume an interrupted run, but honor the normal upper/fuel limits.
+  -- This flag is consumed only after the first valid telemetry sample.
+  local resume=resumePending
+  resumePending=false
   if s.active and (s.charge>=high or s.fuel<=0) then
     switch(false)
     resetAdaptive()
     notice=s.fuel<=0 and (mode..": fuel empty; stopped.") or (mode..": upper threshold; stopped.")
     return readState()
-  elseif not s.active and s.charge<=startThreshold() and s.fuel>0 then
+  elseif not s.active and s.fuel>0 and (s.charge<=startThreshold() or (resume and s.charge<high)) then
     -- If rods were left fully inserted, give the reactor a useful restart.
     if mode=="ADAPTIVE" then adjustRods(s,-10) end
     switch(true)
     resetAdaptive()
-    notice=mode..": lower threshold; started."
+    notice=resume and (mode..": previous run resumed.") or (mode..": lower threshold; started.")
     return readState()
   end
   if mode~="ADAPTIVE" or not sample or not s.active then return s end
@@ -303,7 +353,7 @@ local function draw(s)
     rowButtons(y+1,bh,{{"-100","tempDown",C.gray},{"+100","tempUp",C.gray}})
     center(y+bh+2,goal==100 and "ADAPTIVE FULL: restart at 95% or higher." or "Temp warning only; goal controls rods.",C.yellow)
     center(H-bh-2,configNotice:sub(1,W-2),C.lightGray)
-    center(H-bh-1,"SAVE to retain; boots in MANUAL.",C.lightGray)
+    center(H-bh-1,"SAVE settings; mode resumes on boot.",C.lightGray)
     rowButtons(nav,bh,{{"SAVE","save",C.green},{"DASHBOARD","main",C.blue}})
     return
   end
@@ -329,9 +379,10 @@ local function draw(s)
   rowButtons(rodsY,bh,{{"-10%","r-10",C.gray},{"-1%","r-1",C.gray},{"+1%","r1",C.gray},{"+10%","r10",C.gray}})
   rowButtons(powerY,bh,{{"START","start",C.green},{"STOP","stop",C.red}})
   rowButtons(modeY,bh,{{"MANUAL","manual",mode=="MANUAL" and C.blue or C.gray},{"AUTO","auto",mode=="AUTO" and C.blue or C.gray},{"ADAPTIVE","adaptive",mode=="ADAPTIVE" and C.blue or C.gray},{"SETTINGS","settings",C.gray}})
-  local msg=s.core>=warnTemp and "WARNING: CORE TEMPERATURE HIGH"
+  local msg=stateError and "WARNING: MODE NOT SAVED - CHECK TERMINAL"
+        or s.core>=warnTemp and "WARNING: CORE TEMPERATURE HIGH"
         or s.fuelPct<10 and "WARNING: LOW FUEL" or notice
-  center(compact and 23 or H-bh-1,msg:sub(1,W-2),(s.core>=warnTemp or s.fuelPct<10) and C.yellow or C.lightGray)
+  center(compact and 23 or H-bh-1,msg:sub(1,W-2),(stateError or s.core>=warnTemp or s.fuelPct<10) and C.yellow or C.lightGray)
   center(H,"LIMITS "..startThreshold().."/"..high.."% | TARGET "..round(targetCharge()).."% | Q quit",C.lightGray)
 end
 
@@ -344,13 +395,17 @@ print("S start | X stop | M manual")
 print("A auto | D adaptive")
 print("Arrows: rod +/-1 or +/-10")
 print("T settings | R retry | Q quit")
-print("Q leaves current reactor state.")
+print("Q exits; saved mode resumes next launch.")
 local last=nil
 local function refresh(sample)
   if not fault then
     local ok,result=pcall(function() return regulate(readState(),sample) end)
     if ok then
       last=result
+      if mode~="MANUAL" and savedActive~=last.active then
+        savedActive=last.active
+        persistState()
+      end
       if sample then
         history[#history+1]=math.max(0,last.output)
         if #history>160 then table.remove(history,1) end
@@ -361,7 +416,7 @@ local function refresh(sample)
 end
 local function act(a)
   if a=="quit" then alive=false; return end
-  if a=="retry" then fault=nil; page="main"; notice="Retrying in MANUAL."; return end
+  if a=="retry" then fault=nil; setMode("MANUAL"); page="main"; notice="Retrying in MANUAL."; return end
   if a=="stop" then
     setMode("MANUAL"); switch(false); notice="Manual stop."; return
   end
@@ -429,7 +484,6 @@ if not ok then
   fail(err); print("Controller fault: "..tostring(err))
   pcall(function() if fault then draw(last) end end)
 else
-  mode="MANUAL"
   pcall(function() ink(C.white,C.black); M.clear(); center(2,"DEATH STAR CONTROL OFFLINE",C.yellow); center(4,"Reactor state unchanged."); center(5,"Use computer to restart program.") end)
   print("Controller stopped. Reactor state unchanged.")
 end
